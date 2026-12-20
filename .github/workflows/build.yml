@@ -1,0 +1,674 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p app/lib app/assets/icon app/assets/icons
+          cat > app/lib/main.dart <<'DART_EOF'
+          import 'dart:async';
+          import 'dart:convert';
+          import 'dart:math';
+          import 'package:flutter/material.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          const bg = Color(0xFF0C0D0C), s1 = Color(0xFF161815), s2 = Color(0xFF20231F), s3 = Color(0xFF2C302A);
+          const tx = Color(0xFFE8EBE4), mu = Color(0xFF8E948A), ac = Color(0xFFB4DC7F), ink = Color(0xFF12160C);
+          const cut = 0.15, minH = 4, topUp = 5000;
+          const addrs = ['Нижний Новгород, ул. Родионова, 190', 'Нижний Новгород, Сормовское шоссе, 15', 'Нижний Новгород, пр. Гагарина, 100', 'Бор, ул. Ленина, 50', 'Кстово, ул. Центральная, 12', 'Дзержинск, пр. Чкалова, 30'];
+          const drivers = [['Андрей К.', 'А123ВС 52'], ['Сергей М.', 'Е456КХ 152'], ['Игорь П.', 'М789ОР 52'], ['Дмитрий В.', 'Т321НА 152']];
+          const steps = ['Поиск исполнителя', 'Исполнитель принял заказ', 'Едет к вам', 'Прибыл на объект', 'Работа идет', 'Работа завершена'];
+          const jobSteps = ['Выехал на объект', 'Прибыл на объект', 'Начал работу', 'Завершил работу'];
+
+          class Tp {
+            final String n, icon;
+            final int r, f;
+            const Tp(this.n, this.icon, this.r, this.f);
+          }
+
+          const types = {
+            'mini': Tp('Мини-экскаватор / погрузчик', 'mini', 2000, 500),
+            'backhoe': Tp('Экскаватор-погрузчик', 'backhoe', 2500, 700),
+            'dump': Tp('Самосвал 10-20 т', 'dump', 2000, 500),
+            'crane': Tp('Автокран 25 т', 'crane', 3300, 1500),
+          };
+
+          String fmt(num n) {
+            final s = n.round().toString();
+            final b = StringBuffer();
+            for (var i = 0; i < s.length; i++) {
+              if (i > 0 && (s.length - i) % 3 == 0) b.write('\u00A0');
+              b.write(s[i]);
+            }
+            return '$b ₽';
+          }
+
+          String two(int n) => n.toString().padLeft(2, '0');
+          String stamp(DateTime d) => '${two(d.day)}.${two(d.month)} ${two(d.hour)}:${two(d.minute)}';
+
+          class Rec {
+            final String type, addr, date;
+            final int h;
+            final num sum;
+            Rec(this.type, this.addr, this.h, this.sum, this.date);
+            Map<String, dynamic> toJson() => {'t': type, 'a': addr, 'h': h, 's': sum, 'd': date};
+            factory Rec.from(Map m) => Rec(m['t'], m['a'], m['h'], m['s'] as num, m['d']);
+          }
+
+          class Ord {
+            final String type, addr;
+            final DateTime? date;
+            final int h, d;
+            final num total;
+            int s = 0, w = 0;
+            Ord(this.type, this.addr, this.date, this.h, this.total) : d = Random().nextInt(drivers.length);
+          }
+
+          class Feed {
+            final int id, km, h;
+            final String type, addr;
+            final num pay;
+            final DateTime dl;
+            int s = 0;
+            Feed(this.id, this.type, this.addr, this.km, this.h, this.pay, this.dl);
+          }
+
+          class Store extends ChangeNotifier {
+            num bc = 0, be = 0;
+            List<Rec> hc = [], he = [];
+            String myType = 'backhoe';
+            Ord? ord;
+            Timer? tm, ft;
+            bool online = false, cust = true;
+            List<Feed> feed = [];
+            Feed? job;
+            int nid = 1;
+            final rnd = Random();
+
+            List<Rec> _dec(String? s) => s == null ? [] : (jsonDecode(s) as List).map((e) => Rec.from(e as Map)).toList();
+
+            Future<void> load() async {
+              final p = await SharedPreferences.getInstance();
+              bc = p.getDouble('bc') ?? 0;
+              be = p.getDouble('be') ?? 0;
+              myType = p.getString('mt') ?? 'backhoe';
+              hc = _dec(p.getString('hc'));
+              he = _dec(p.getString('he'));
+              notifyListeners();
+            }
+
+            Future<void> save() async {
+              final p = await SharedPreferences.getInstance();
+              await p.setDouble('bc', bc.toDouble());
+              await p.setDouble('be', be.toDouble());
+              await p.setString('mt', myType);
+              await p.setString('hc', jsonEncode(hc));
+              await p.setString('he', jsonEncode(he));
+            }
+
+            void topup() {
+              if (cust) {
+                bc += topUp;
+              } else {
+                be += topUp;
+              }
+              save();
+              notifyListeners();
+            }
+
+            void order(Ord o) {
+              bc -= o.total;
+              ord = o;
+              tm?.cancel();
+              tm = Timer.periodic(const Duration(seconds: 3), (_) {
+                final x = ord;
+                if (x == null) {
+                  tm?.cancel();
+                  return;
+                }
+                if (x.s == 0) {
+                  x.w++;
+                  if (x.w > 2) {
+                    x.s = 1;
+                    x.w = 2;
+                  }
+                } else if (x.s < 5) {
+                  x.s++;
+                } else {
+                  tm?.cancel();
+                }
+                notifyListeners();
+              });
+              save();
+              notifyListeners();
+            }
+
+            void cancelOrd() {
+              tm?.cancel();
+              bc += ord!.total;
+              ord = null;
+              save();
+              notifyListeners();
+            }
+
+            void payOrd() {
+              final o = ord!;
+              tm?.cancel();
+              hc.insert(0, Rec(o.type, o.addr, o.h, o.total, stamp(DateTime.now())));
+              ord = null;
+              save();
+              notifyListeners();
+            }
+
+            void setOnline(bool v) {
+              online = v;
+              ft?.cancel();
+              feed = [];
+              if (v) ft = Timer.periodic(const Duration(seconds: 1), _ftick);
+              notifyListeners();
+            }
+
+            void _ftick(Timer _) {
+              if (job != null) return;
+              final t = DateTime.now();
+              feed.removeWhere((f) => f.dl.isBefore(t));
+              if (feed.length < 2 && rnd.nextDouble() < .3) {
+                final h = minH + rnd.nextInt(5);
+                final tp = types[myType]!;
+                feed.add(Feed(nid++, myType, addrs[rnd.nextInt(addrs.length)], 1 + rnd.nextInt(18), h, (tp.f + tp.r * h) * (1 - cut), t.add(const Duration(seconds: 45))));
+              }
+              notifyListeners();
+            }
+
+            void setMyType(String v) {
+              myType = v;
+              feed = [];
+              save();
+              notifyListeners();
+            }
+
+            void take(Feed f) {
+              job = f;
+              feed = [];
+              notifyListeners();
+            }
+
+            void jobStep() {
+              final j = job!;
+              j.s++;
+              if (j.s >= 4) {
+                be += j.pay;
+                he.insert(0, Rec(j.type, j.addr, j.h, j.pay, stamp(DateTime.now())));
+                job = null;
+                save();
+              }
+              notifyListeners();
+            }
+          }
+
+          final st = Store();
+
+          void main() => runApp(const SpecGo());
+
+          class SpecGo extends StatelessWidget {
+            const SpecGo({super.key});
+            @override
+            Widget build(BuildContext c) => MaterialApp(
+                  title: 'СпецГо',
+                  debugShowCheckedModeBanner: false,
+                  theme: ThemeData(useMaterial3: true, brightness: Brightness.dark, scaffoldBackgroundColor: bg, colorScheme: const ColorScheme.dark(primary: ac, onPrimary: ink, surface: s1)),
+                  home: const Shell(),
+                );
+          }
+
+          // ---------- helpers ----------
+          void snack(BuildContext c, String m) => ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m), backgroundColor: s3));
+
+          Widget card(Widget child) => Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(color: s1, border: Border.all(color: s2), borderRadius: BorderRadius.circular(14)),
+                child: child,
+              );
+
+          Widget h2(String t) => Padding(padding: const EdgeInsets.fromLTRB(0, 18, 0, 8), child: Text(t, style: const TextStyle(color: mu, fontWeight: FontWeight.w600)));
+
+          Widget big(String t, VoidCallback f, {bool alt = false}) => Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: f,
+                    style: FilledButton.styleFrom(backgroundColor: alt ? s2 : ac, foregroundColor: alt ? tx : ink, padding: const EdgeInsets.symmetric(vertical: 15), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+                    child: Text(t, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                  ),
+                ),
+              );
+
+          Widget seg(List<String> l, int sel, void Function(int) f) => Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(color: s1, borderRadius: BorderRadius.circular(12)),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  for (var i = 0; i < l.length; i++)
+                    GestureDetector(
+                      onTap: () => f(i),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                        decoration: BoxDecoration(color: i == sel ? ac : null, borderRadius: BorderRadius.circular(9)),
+                        child: Text(l[i], style: TextStyle(fontWeight: FontWeight.w600, color: i == sel ? ink : mu)),
+                      ),
+                    ),
+                ]),
+              );
+
+          Widget timeline(List<String> l, int cur) => Column(children: [
+                for (var i = 0; i < l.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 7),
+                    child: Row(children: [
+                      Container(width: 12, height: 12, margin: const EdgeInsets.only(left: 4, right: 14), decoration: BoxDecoration(shape: BoxShape.circle, color: i < cur ? ac : null, border: Border.all(color: i <= cur ? ac : s3, width: 2))),
+                      Text(l[i], style: TextStyle(color: i < cur ? tx : (i == cur ? ac : mu), fontWeight: i == cur ? FontWeight.w700 : FontWeight.w400)),
+                    ]),
+                  ),
+              ]);
+
+          Widget tIcon(String k, double s) => Image.asset('assets/icons/${types[k]!.icon}.png', width: s, height: s);
+
+          // ---------- shell ----------
+          class Shell extends StatefulWidget {
+            const Shell({super.key});
+            @override
+            State<Shell> createState() => _ShellState();
+          }
+
+          class _ShellState extends State<Shell> {
+            int tabC = 0, tabE = 0;
+            @override
+            void initState() {
+              super.initState();
+              st.load();
+            }
+
+            @override
+            Widget build(BuildContext context) => ListenableBuilder(
+                  listenable: st,
+                  builder: (c, _) {
+                    final cust = st.cust;
+                    final body = cust ? (tabC == 0 ? (st.ord == null ? const OrderForm() : const OrderView()) : HistView(st.hc, false)) : (tabE == 0 ? const FeedView() : HistView(st.he, true));
+                    return Scaffold(
+                      body: SafeArea(
+                        child: Column(children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+                            child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              const Text.rich(TextSpan(children: [TextSpan(text: 'Спец'), TextSpan(text: 'Го', style: TextStyle(color: ac))]), style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                              seg(['Заказчик', 'Исполнитель'], cust ? 0 : 1, (i) {
+                                st.cust = i == 0;
+                                st.notifyListeners();
+                              }),
+                            ]),
+                          ),
+                          Container(
+                            margin: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(color: s1, border: Border.all(color: s3), borderRadius: BorderRadius.circular(16)),
+                            child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Text(cust ? 'Баланс (тест)' : 'Заработано (тест)', style: const TextStyle(color: mu)),
+                                Text(fmt(cust ? st.bc : st.be), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+                                if (cust && st.ord != null) Text('в заморозке ${fmt(st.ord!.total)}', style: const TextStyle(color: mu)),
+                              ]),
+                              OutlinedButton(onPressed: st.topup, style: OutlinedButton.styleFrom(foregroundColor: ac, side: const BorderSide(color: ac), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))), child: Text('+ ${fmt(topUp)}')),
+                            ]),
+                          ),
+                          Expanded(child: SingleChildScrollView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 24), child: body)),
+                        ]),
+                      ),
+                      bottomNavigationBar: NavigationBar(
+                        backgroundColor: s1,
+                        indicatorColor: s3,
+                        selectedIndex: cust ? tabC : tabE,
+                        onDestinationSelected: (i) => setState(() {
+                          if (cust) {
+                            tabC = i;
+                          } else {
+                            tabE = i;
+                          }
+                        }),
+                        destinations: [
+                          NavigationDestination(icon: const Icon(Icons.add_circle_outline), label: cust ? 'Заказ' : 'Заявки'),
+                          const NavigationDestination(icon: Icon(Icons.history), label: 'История'),
+                        ],
+                      ),
+                    );
+                  },
+                );
+          }
+
+          // ---------- customer ----------
+          class OrderForm extends StatefulWidget {
+            const OrderForm({super.key});
+            @override
+            State<OrderForm> createState() => _OrderFormState();
+          }
+
+          class _OrderFormState extends State<OrderForm> {
+            String type = 'backhoe';
+            int when = 0, h = minH;
+            DateTime? date;
+            final c = TextEditingController();
+
+            @override
+            void dispose() {
+              c.dispose();
+              super.dispose();
+            }
+
+            Future<void> pick() async {
+              final d = await showDatePicker(context: context, firstDate: DateTime.now(), lastDate: DateTime.now().add(const Duration(days: 90)), initialDate: DateTime.now());
+              if (d == null || !mounted) return;
+              final t = await showTimePicker(context: context, initialTime: const TimeOfDay(hour: 9, minute: 0));
+              if (t == null) return;
+              setState(() => date = DateTime(d.year, d.month, d.day, t.hour, t.minute));
+            }
+
+            void go() {
+              final tp = types[type]!;
+              final total = tp.f + tp.r * h;
+              if (c.text.trim().isEmpty) return snack(context, 'Укажите адрес объекта');
+              if (when == 1 && date == null) return snack(context, 'Выберите дату и время');
+              if (st.bc < total) return snack(context, 'Не хватает денег. Нажмите + для тестового пополнения');
+              st.order(Ord(type, c.text.trim(), when == 1 ? date : null, h, total));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final tp = types[type]!;
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                h2('Какая техника нужна'),
+                GridView.count(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 1.2,
+                  children: [
+                    for (final e in types.entries)
+                      GestureDetector(
+                        onTap: () => setState(() => type = e.key),
+                        child: Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(color: e.key == type ? s2 : s1, border: Border.all(color: e.key == type ? ac : s2, width: 1.5), borderRadius: BorderRadius.circular(14)),
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            tIcon(e.key, 48),
+                            const Spacer(),
+                            Text(e.value.n, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                            Text('от ${fmt(e.value.r)} в час', style: const TextStyle(color: mu, fontSize: 12)),
+                          ]),
+                        ),
+                      ),
+                  ],
+                ),
+                h2('Адрес объекта'),
+                TextField(controller: c, decoration: InputDecoration(hintText: 'Улица и дом', filled: true, fillColor: s1, border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none))),
+                const SizedBox(height: 8),
+                Wrap(spacing: 6, children: [for (final a in addrs.take(4)) ActionChip(label: Text(a.split(', ').last, style: const TextStyle(fontSize: 12)), backgroundColor: s2, side: BorderSide.none, onPressed: () => setState(() => c.text = a))]),
+                h2('Когда подать'),
+                Row(children: [
+                  seg(['Сейчас', 'На дату'], when, (i) => setState(() => when = i)),
+                  if (when == 1) ...[const SizedBox(width: 10), TextButton(onPressed: pick, child: Text(date == null ? 'Выбрать' : stamp(date!)))],
+                ]),
+                h2('Длительность'),
+                Row(children: [
+                  IconButton.filledTonal(onPressed: h > minH ? () => setState(() => h--) : null, icon: const Icon(Icons.remove)),
+                  SizedBox(width: 70, child: Text('$h ч', textAlign: TextAlign.center, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700))),
+                  IconButton.filledTonal(onPressed: h < 12 ? () => setState(() => h++) : null, icon: const Icon(Icons.add)),
+                  const SizedBox(width: 10),
+                  const Text('минимум 4 ч', style: TextStyle(color: mu)),
+                ]),
+                const SizedBox(height: 16),
+                card(Column(children: [
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [const Text('Подача', style: TextStyle(color: mu)), Text(fmt(tp.f), style: const TextStyle(color: mu))]),
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text('Работа: ${fmt(tp.r)} x $h ч', style: const TextStyle(color: mu)), Text(fmt(tp.r * h), style: const TextStyle(color: mu))]),
+                  const Divider(color: s3),
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [const Text('Итого', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)), Text(fmt(tp.f + tp.r * h), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700))]),
+                ])),
+                big('Заказать', go),
+              ]);
+            }
+          }
+
+          class OrderView extends StatelessWidget {
+            const OrderView({super.key});
+            @override
+            Widget build(BuildContext context) {
+              final o = st.ord!;
+              final tp = types[o.type]!;
+              final d = drivers[o.d];
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const SizedBox(height: 8),
+                card(Row(children: [
+                  tIcon(o.type, 44),
+                  const SizedBox(width: 12),
+                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(tp.n, style: const TextStyle(fontWeight: FontWeight.w700)), Text(o.addr, style: const TextStyle(color: mu)), Text('${o.date == null ? 'Подача сейчас' : 'Подача ${stamp(o.date!)}'}, ${o.h} ч', style: const TextStyle(color: mu))])),
+                  Text(fmt(o.total), style: const TextStyle(color: ac, fontWeight: FontWeight.w700)),
+                ])),
+                if (o.s == 0)
+                  card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Text('Ищем исполнителя', style: TextStyle(fontWeight: FontWeight.w700)),
+                    Text('Волна ${o.w + 1} из 3: радиус ${[3, 15, 40][o.w]} км, 45 секунд на ответ', style: const TextStyle(color: mu)),
+                    const SizedBox(height: 10),
+                    LinearProgressIndicator(value: (o.w + 1) / 3, color: ac, backgroundColor: s3),
+                  ]))
+                else
+                  card(Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(d[0], style: const TextStyle(fontWeight: FontWeight.w700)), Text('${d[1]}, рейтинг 4.9', style: const TextStyle(color: mu))]), tIcon(o.type, 36)])),
+                timeline(steps, o.s),
+                if (o.s == 0) big('Отменить заказ', st.cancelOrd, alt: true),
+                if (o.s == 5) ...[
+                  const Padding(padding: EdgeInsets.only(top: 8), child: Text('Деньги заморожены. После подписания акта они уйдут исполнителю.', style: TextStyle(color: mu))),
+                  big('Подписать акт и оплатить', () {
+                    st.payOrd();
+                    snack(context, 'Оплачено, акт подписан');
+                  }),
+                ],
+              ]);
+            }
+          }
+
+          // ---------- executor ----------
+          class FeedView extends StatelessWidget {
+            const FeedView({super.key});
+            @override
+            Widget build(BuildContext context) {
+              final j = st.job;
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const SizedBox(height: 8),
+                card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(st.online ? 'На линии' : 'Не на линии', style: const TextStyle(fontWeight: FontWeight.w700)), seg(['Да', 'Нет'], st.online ? 0 : 1, (i) => st.setOnline(i == 0))]),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    value: st.myType,
+                    dropdownColor: s2,
+                    decoration: const InputDecoration(labelText: 'Моя техника'),
+                    items: [for (final e in types.entries) DropdownMenuItem(value: e.key, child: Text(e.value.n))],
+                    onChanged: j != null ? null : (v) => st.setMyType(v!),
+                  ),
+                ])),
+                if (j != null) ...[
+                  card(Row(children: [
+                    tIcon(j.type, 44),
+                    const SizedBox(width: 12),
+                    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(types[j.type]!.n, style: const TextStyle(fontWeight: FontWeight.w700)), Text(j.addr, style: const TextStyle(color: mu)), Text('${j.h} ч, ${j.km} км от вас', style: const TextStyle(color: mu))])),
+                    Text('+${fmt(j.pay)}', style: const TextStyle(color: ac, fontWeight: FontWeight.w700)),
+                  ])),
+                  timeline(['Заказ принят', ...jobSteps], j.s + 1),
+                  big(jobSteps[j.s], st.jobStep),
+                ] else if (!st.online)
+                  card(const Text('Выйдите на линию, чтобы получать заказы.', style: TextStyle(color: mu)))
+                else if (st.feed.isEmpty)
+                  card(const Text('Ждем заказы рядом с вами', style: TextStyle(color: mu)))
+                else
+                  for (final f in st.feed)
+                    card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Row(children: [
+                        tIcon(f.type, 36),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text(types[f.type]!.n, style: const TextStyle(fontWeight: FontWeight.w700))),
+                        Text(fmt(f.pay), style: const TextStyle(color: ac, fontWeight: FontWeight.w700)),
+                      ]),
+                      Text(f.addr, style: const TextStyle(color: mu)),
+                      Text('${f.km} км от вас, ${f.h} ч, ваша доля ${100 - (cut * 100).round()}%', style: const TextStyle(color: mu)),
+                      const SizedBox(height: 10),
+                      LinearProgressIndicator(value: max(0, f.dl.difference(DateTime.now()).inMilliseconds / 45000), color: ac, backgroundColor: s3),
+                      Row(children: [
+                        Expanded(child: big('Пропустить', () {
+                          st.feed.remove(f);
+                          st.notifyListeners();
+                        }, alt: true)),
+                        const SizedBox(width: 8),
+                        Expanded(child: big('Принять', () => st.take(f))),
+                      ]),
+                    ])),
+              ]);
+            }
+          }
+
+          // ---------- history ----------
+          class HistView extends StatelessWidget {
+            final List<Rec> list;
+            final bool earn;
+            const HistView(this.list, this.earn, {super.key});
+            @override
+            Widget build(BuildContext context) {
+              if (list.isEmpty) return Padding(padding: const EdgeInsets.only(top: 14), child: card(Text(earn ? 'Завершенные заказы появятся здесь.' : 'Пока пусто. Закажите первую технику на вкладке Заказ.', style: const TextStyle(color: mu))));
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                h2('Завершенные заказы'),
+                for (final r in list)
+                  card(Row(children: [
+                    tIcon(r.type, 36),
+                    const SizedBox(width: 12),
+                    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(types[r.type]!.n, style: const TextStyle(fontWeight: FontWeight.w700)), Text(r.addr, style: const TextStyle(color: mu)), Text('${r.date}, ${r.h} ч', style: const TextStyle(color: mu))])),
+                    Text('${earn ? '+' : ''}${fmt(r.sum)}', style: const TextStyle(color: ac, fontWeight: FontWeight.w700)),
+                  ])),
+              ]);
+            }
+          }
+          DART_EOF
+          cat > app/pubspec.yaml <<'PUB_EOF'
+          name: spetsgo
+          description: СпецГо, заказ спецтехники
+          publish_to: none
+          version: 0.1.0+1
+          environment:
+            sdk: ">=3.0.0 <4.0.0"
+          dependencies:
+            flutter:
+              sdk: flutter
+            shared_preferences: ^2.2.0
+          dev_dependencies:
+            flutter_launcher_icons: ^0.13.1
+          flutter:
+            uses-material-design: true
+            assets:
+              - assets/icons/
+          flutter_launcher_icons:
+            android: true
+            ios: true
+            image_path: assets/icon/icon.png
+            adaptive_icon_background: "#0C0D0C"
+            adaptive_icon_foreground: assets/icon/foreground.png
+            remove_alpha_ios: true
+          PUB_EOF
+          cat > app/icons.py <<'PY_EOF'
+          from PIL import Image, ImageDraw
+          L=(180,220,127,255);D=(12,13,12,255);G=(44,48,42,255)
+          K=2  # supersample
+          def canvas(): return Image.new('RGBA',(1024*K,1024*K),(0,0,0,0))
+          def mk(d,sc=1.0,ox=0,oy=0):
+              def P(x,y): return ((512+(x-512)*sc+ox)*K,(512+(y-512)*sc+oy)*K)
+              def poly(pts,c=L): d.polygon([P(*p) for p in pts],fill=c)
+              def rect(x1,y1,x2,y2,r=0,c=L): d.rounded_rectangle([*P(x1,y1),*P(x2,y2)],radius=r*sc*K,fill=c)
+              def circ(x,y,r,c=L):
+                  a=P(x,y);rr=r*sc*K;d.ellipse([a[0]-rr,a[1]-rr,a[0]+rr,a[1]+rr],fill=c)
+              def line(a,b,w,c=L):
+                  p,q=P(*a),P(*b);d.line([*p,*q],fill=c,width=int(w*sc*K))
+                  for z in(a,b):circ(z[0],z[1],w/2,c)
+              return poly,rect,circ,line
+          def excavator(d,**k):
+              poly,rect,circ,line=mk(d,**k)
+              rect(200,700,640,800,50);[circ(x,750,20,D) for x in(280,420,560)]
+              poly([(240,560),(500,560),(560,610),(560,700),(240,700)]);rect(190,590,255,700,14)
+              poly([(300,560),(300,440),(450,440),(500,560)]);poly([(335,475),(335,540),(462,540),(428,475)],D)
+              line((520,600),(700,330),46);line((700,330),(820,570),38)
+              poly([(790,540),(890,560),(860,650),(770,620)])
+          def skid(d,**k):
+              poly,rect,circ,line=mk(d,**k)
+              rect(330,470,720,720,40);poly([(380,500),(380,610),(560,610),(560,500)],D)
+              line((340,580),(190,650),44);poly([(110,590),(215,580),(235,740),(110,740)])
+              for x in(420,640):circ(x,750,85);circ(x,750,38,D)
+          def dump(d,**k):
+              poly,rect,circ,line=mk(d,**k)
+              poly([(130,430),(600,500),(600,700),(130,700)])
+              poly([(640,520),(770,520),(870,640),(870,720),(640,720)]);poly([(690,550),(690,625),(800,625),(755,550)],D)
+              for x in(250,500,760):circ(x,750,72);circ(x,750,30,D)
+          def crane(d,**k):
+              poly,rect,circ,line=mk(d,**k)
+              rect(120,640,900,730,24);poly([(690,520),(820,520),(900,640),(690,640)]);poly([(725,548),(725,615),(840,615),(805,548)],D)
+              rect(180,580,640,650,16);line((260,600),(600,210),40);line((600,210),(600,420),10)
+              circ(600,450,28);circ(600,450,12,D)
+              for x in(240,420,780):circ(x,750,66);circ(x,750,26,D)
+          def out(fn,path,size,**k):
+              im=canvas();fn(ImageDraw.Draw(im),**k);im.resize((size,size),Image.LANCZOS).save(path)
+          def bgimg(rounded):
+              im=canvas();d=ImageDraw.Draw(im)
+              if rounded: d.rounded_rectangle([0,0,1024*K,1024*K],radius=230*K,fill=D)
+              else: d.rectangle([0,0,1024*K,1024*K],fill=D)
+              d.rounded_rectangle([150*K,822*K,874*K,842*K],radius=10*K,fill=G);return im
+          # legacy icon (full, with ground line)
+          im=bgimg(False);excavator(ImageDraw.Draw(im),sc=0.9,ox=-10,oy=-15)
+          im.resize((1024,1024),Image.LANCZOS).convert('RGB').save('assets/icon/icon.png')
+          out(excavator,'assets/icon/foreground.png',1024,sc=0.7,ox=-20,oy=10)
+          for n,f in(('backhoe',excavator),('mini',skid),('dump',dump),('crane',crane)):out(f,f'assets/icons/{n}.png',160)
+          PY_EOF
+
+      - name: Draw icons
+        working-directory: app
+        run: |
+          pip install pillow
+          python3 icons.py
+      - name: Generate platform folders
+        working-directory: app
+        run: |
+          cp lib/main.dart /tmp/main.dart
+          cp pubspec.yaml /tmp/pubspec.yaml
+          flutter create . --org ru.spetsgo --project-name spetsgo
+          cp /tmp/main.dart lib/main.dart
+          cp /tmp/pubspec.yaml pubspec.yaml
+          rm -rf test
+      - name: Build
+        working-directory: app
+        run: |
+          flutter pub get
+          dart run flutter_launcher_icons
+          flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spetsgo-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
