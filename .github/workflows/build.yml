@@ -25,12 +25,18 @@ jobs:
           import 'dart:convert';
           import 'dart:math';
           import 'package:flutter/material.dart';
+          import 'package:flutter_map/flutter_map.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:latlong2/latlong.dart' show LatLng;
           import 'package:shared_preferences/shared_preferences.dart';
 
           const bg = Color(0xFF0C0D0C), s1 = Color(0xFF161815), s2 = Color(0xFF20231F), s3 = Color(0xFF2C302A);
           const tx = Color(0xFFE8EBE4), mu = Color(0xFF8E948A), ac = Color(0xFFB4DC7F), ink = Color(0xFF12160C);
           const cut = 0.15, minH = 4, topUp = 5000;
           const addrs = ['Нижний Новгород, ул. Родионова, 190', 'Нижний Новгород, Сормовское шоссе, 15', 'Нижний Новгород, пр. Гагарина, 100', 'Бор, ул. Ленина, 50', 'Кстово, ул. Центральная, 12', 'Дзержинск, пр. Чкалова, 30'];
+          const addrPts = [LatLng(56.2967, 43.9457), LatLng(56.3500, 43.8700), LatLng(56.2700, 43.9750), LatLng(56.3560, 44.0650), LatLng(56.1500, 44.1950), LatLng(56.2380, 43.4600)];
+          const nn = LatLng(56.3269, 44.0059);
+          const darkMap = ColorFilter.matrix(<double>[-0.2126, -0.7152, -0.0722, 0, 255, -0.2126, -0.7152, -0.0722, 0, 255, -0.2126, -0.7152, -0.0722, 0, 255, 0, 0, 0, 1, 0]);
           const drivers = [['Андрей К.', 'А123ВС 52'], ['Сергей М.', 'Е456КХ 152'], ['Игорь П.', 'М789ОР 52'], ['Дмитрий В.', 'Т321НА 152']];
           const steps = ['Поиск исполнителя', 'Исполнитель принял заказ', 'Едет к вам', 'Прибыл на объект', 'Работа идет', 'Работа завершена'];
           const jobSteps = ['Выехал на объект', 'Прибыл на объект', 'Начал работу', 'Завершил работу'];
@@ -72,20 +78,22 @@ jobs:
 
           class Ord {
             final String type, addr;
+            final LatLng pt;
             final DateTime? date;
             final int h, d;
             final num total;
             int s = 0, w = 0;
-            Ord(this.type, this.addr, this.date, this.h, this.total) : d = Random().nextInt(drivers.length);
+            Ord(this.type, this.addr, this.pt, this.date, this.h, this.total) : d = Random().nextInt(drivers.length);
           }
 
           class Feed {
             final int id, km, h;
             final String type, addr;
+            final LatLng pt;
             final num pay;
             final DateTime dl;
             int s = 0;
-            Feed(this.id, this.type, this.addr, this.km, this.h, this.pay, this.dl);
+            Feed(this.id, this.type, this.addr, this.pt, this.km, this.h, this.pay, this.dl);
           }
 
           class Store extends ChangeNotifier {
@@ -186,13 +194,17 @@ jobs:
             void _ftick(Timer _) {
               if (job != null) return;
               final t = DateTime.now();
+              final n = feed.length;
               feed.removeWhere((f) => f.dl.isBefore(t));
+              var ch = feed.length != n;
               if (feed.length < 2 && rnd.nextDouble() < .3) {
                 final h = minH + rnd.nextInt(5);
                 final tp = types[myType]!;
-                feed.add(Feed(nid++, myType, addrs[rnd.nextInt(addrs.length)], 1 + rnd.nextInt(18), h, (tp.f + tp.r * h) * (1 - cut), t.add(const Duration(seconds: 45))));
+                final i = rnd.nextInt(addrs.length);
+                feed.add(Feed(nid++, myType, addrs[i], addrPts[i], 1 + rnd.nextInt(18), h, (tp.f + tp.r * h) * (1 - cut), t.add(const Duration(seconds: 45))));
+                ch = true;
               }
-              notifyListeners();
+              if (ch) notifyListeners();
             }
 
             void setMyType(String v) {
@@ -288,7 +300,77 @@ jobs:
                   ),
               ]);
 
+          Widget timerBar(Feed f) {
+            final ms = max(1, f.dl.difference(DateTime.now()).inMilliseconds);
+            return TweenAnimationBuilder<double>(
+              key: ValueKey('p${f.id}'),
+              tween: Tween(begin: ms / 45000, end: 0.0),
+              duration: Duration(milliseconds: ms),
+              builder: (_, v, __) => LinearProgressIndicator(value: v, color: ac, backgroundColor: s3),
+            );
+          }
+
           Widget tIcon(String k, double s) => Image.asset('assets/icons/${types[k]!.icon}.png', width: s, height: s);
+
+          LatLng approach(LatLng t, double f) => LatLng(t.latitude + 0.04 * (1 - f), t.longitude - 0.06 * (1 - f));
+
+          Future<String> geocode(LatLng p) async {
+            try {
+              final r = await http.get(Uri.parse('https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${p.latitude}&lon=${p.longitude}&accept-language=ru'), headers: {'User-Agent': 'spetsgo-app/0.1'}).timeout(const Duration(seconds: 6));
+              final a = (jsonDecode(r.body) as Map)['address'] as Map?;
+              if (a != null) {
+                final parts = [a['city'] ?? a['town'] ?? a['village'] ?? '', a['road'] ?? a['pedestrian'] ?? '', a['house_number'] ?? ''];
+                final t = parts.where((e) => e.toString().isNotEmpty).join(', ');
+                if (t.isNotEmpty) return t;
+              }
+            } catch (_) {}
+            return 'Точка на карте (${p.latitude.toStringAsFixed(4)}, ${p.longitude.toStringAsFixed(4)})';
+          }
+
+          class MapBox extends StatefulWidget {
+            final LatLng? pick, unit;
+            final String? unitType;
+            final void Function(LatLng)? onTap;
+            final double h;
+            const MapBox({super.key, this.pick, this.unit, this.unitType, this.onTap, this.h = 240});
+            @override
+            State<MapBox> createState() => _MapBoxState();
+          }
+
+          class _MapBoxState extends State<MapBox> {
+            final mc = MapController();
+            @override
+            void didUpdateWidget(MapBox old) {
+              super.didUpdateWidget(old);
+              final p = widget.pick;
+              if (p != null && p != old.pick) mc.move(p, mc.camera.zoom);
+            }
+
+            @override
+            Widget build(BuildContext context) => ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: SizedBox(
+                    height: widget.h,
+                    child: FlutterMap(
+                      mapController: mc,
+                      options: MapOptions(initialCenter: widget.pick ?? nn, initialZoom: 11, minZoom: 9, maxZoom: 18, onTap: widget.onTap == null ? null : (_, p) => widget.onTap!(p)),
+                      children: [
+                        TileLayer(
+                          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                          userAgentPackageName: 'ru.spetsgo.spetsgo',
+                          tileBuilder: (ctx, tile, _) => ColorFiltered(colorFilter: darkMap, child: tile),
+                        ),
+                        MarkerLayer(markers: [
+                          if (widget.pick != null) Marker(point: widget.pick!, width: 44, height: 44, alignment: Alignment.topCenter, child: const Icon(Icons.location_on, color: ac, size: 44)),
+                          if (widget.unit != null && widget.unitType != null)
+                            Marker(point: widget.unit!, width: 44, height: 44, child: Container(padding: const EdgeInsets.all(5), decoration: BoxDecoration(color: s1, shape: BoxShape.circle, border: Border.all(color: ac, width: 2)), child: tIcon(widget.unitType!, 30))),
+                        ]),
+                        const RichAttributionWidget(attributions: [TextSourceAttribution('OpenStreetMap contributors')]),
+                      ],
+                    ),
+                  ),
+                );
+          }
 
           // ---------- shell ----------
           class Shell extends StatefulWidget {
@@ -372,7 +454,17 @@ jobs:
             String type = 'backhoe';
             int when = 0, h = minH;
             DateTime? date;
+            LatLng? pick;
             final c = TextEditingController();
+
+            Future<void> onMap(LatLng p) async {
+              setState(() {
+                pick = p;
+                c.text = 'Определяем адрес...';
+              });
+              final a = await geocode(p);
+              if (mounted && pick == p) setState(() => c.text = a);
+            }
 
             @override
             void dispose() {
@@ -394,7 +486,7 @@ jobs:
               if (c.text.trim().isEmpty) return snack(context, 'Укажите адрес объекта');
               if (when == 1 && date == null) return snack(context, 'Выберите дату и время');
               if (st.bc < total) return snack(context, 'Не хватает денег. Нажмите + для тестового пополнения');
-              st.order(Ord(type, c.text.trim(), when == 1 ? date : null, h, total));
+              st.order(Ord(type, c.text.trim(), pick ?? LatLng(nn.latitude + (Random().nextDouble() - .5) * .06, nn.longitude + (Random().nextDouble() - .5) * .1), when == 1 ? date : null, h, total));
             }
 
             @override
@@ -429,7 +521,13 @@ jobs:
                 h2('Адрес объекта'),
                 TextField(controller: c, decoration: InputDecoration(hintText: 'Улица и дом', filled: true, fillColor: s1, border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none))),
                 const SizedBox(height: 8),
-                Wrap(spacing: 6, children: [for (final a in addrs.take(4)) ActionChip(label: Text(a.split(', ').last, style: const TextStyle(fontSize: 12)), backgroundColor: s2, side: BorderSide.none, onPressed: () => setState(() => c.text = a))]),
+                MapBox(pick: pick, onTap: onMap),
+                const Padding(padding: EdgeInsets.only(top: 4), child: Text('Нажмите на карту, чтобы указать точку объекта', style: TextStyle(color: mu, fontSize: 12))),
+                const SizedBox(height: 8),
+                Wrap(spacing: 6, children: [for (final a in addrs.take(4)) ActionChip(label: Text(a.split(', ').last, style: const TextStyle(fontSize: 12)), backgroundColor: s2, side: BorderSide.none, onPressed: () => setState(() {
+                    c.text = a;
+                    pick = addrPts[addrs.indexOf(a)];
+                  }))]),
                 h2('Когда подать'),
                 Row(children: [
                   seg(['Сейчас', 'На дату'], when, (i) => setState(() => when = i)),
@@ -470,6 +568,8 @@ jobs:
                   Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(tp.n, style: const TextStyle(fontWeight: FontWeight.w700)), Text(o.addr, style: const TextStyle(color: mu)), Text('${o.date == null ? 'Подача сейчас' : 'Подача ${stamp(o.date!)}'}, ${o.h} ч', style: const TextStyle(color: mu))])),
                   Text(fmt(o.total), style: const TextStyle(color: ac, fontWeight: FontWeight.w700)),
                 ])),
+                MapBox(pick: o.pt, unit: o.s == 0 ? null : approach(o.pt, o.s == 1 ? 0 : (o.s == 2 ? .5 : 1)), unitType: o.type, h: 200),
+                const SizedBox(height: 10),
                 if (o.s == 0)
                   card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     const Text('Ищем исполнителя', style: TextStyle(fontWeight: FontWeight.w700)),
@@ -518,6 +618,8 @@ jobs:
                     Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(types[j.type]!.n, style: const TextStyle(fontWeight: FontWeight.w700)), Text(j.addr, style: const TextStyle(color: mu)), Text('${j.h} ч, ${j.km} км от вас', style: const TextStyle(color: mu))])),
                     Text('+${fmt(j.pay)}', style: const TextStyle(color: ac, fontWeight: FontWeight.w700)),
                   ])),
+                  MapBox(pick: j.pt, unit: approach(j.pt, j.s == 0 ? 0 : (j.s == 1 ? .5 : 1)), unitType: j.type, h: 200),
+                  const SizedBox(height: 10),
                   timeline(['Заказ принят', ...jobSteps], j.s + 1),
                   big(jobSteps[j.s], st.jobStep),
                 ] else if (!st.online)
@@ -526,7 +628,7 @@ jobs:
                   card(const Text('Ждем заказы рядом с вами', style: TextStyle(color: mu)))
                 else
                   for (final f in st.feed)
-                    card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    KeyedSubtree(key: ValueKey(f.id), child: card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Row(children: [
                         tIcon(f.type, 36),
                         const SizedBox(width: 10),
@@ -536,7 +638,7 @@ jobs:
                       Text(f.addr, style: const TextStyle(color: mu)),
                       Text('${f.km} км от вас, ${f.h} ч, ваша доля ${100 - (cut * 100).round()}%', style: const TextStyle(color: mu)),
                       const SizedBox(height: 10),
-                      LinearProgressIndicator(value: max(0, f.dl.difference(DateTime.now()).inMilliseconds / 45000), color: ac, backgroundColor: s3),
+                      timerBar(f),
                       Row(children: [
                         Expanded(child: big('Пропустить', () {
                           st.feed.remove(f);
@@ -545,7 +647,7 @@ jobs:
                         const SizedBox(width: 8),
                         Expanded(child: big('Принять', () => st.take(f))),
                       ]),
-                    ])),
+                    ]))),
               ]);
             }
           }
@@ -582,6 +684,9 @@ jobs:
             flutter:
               sdk: flutter
             shared_preferences: ^2.2.0
+            flutter_map: ^7.0.2
+            latlong2: ^0.9.1
+            http: ^1.2.0
           dev_dependencies:
             flutter_launcher_icons: ^0.13.1
           flutter:
@@ -662,6 +767,7 @@ jobs:
           cp /tmp/main.dart lib/main.dart
           cp /tmp/pubspec.yaml pubspec.yaml
           rm -rf test
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
       - name: Build
         working-directory: app
         run: |
